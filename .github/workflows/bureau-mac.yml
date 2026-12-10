@@ -25,6 +25,17 @@ jobs:
     timeout-minutes: 330
 
     steps:
+      - name: Autoriser la capture d'écran et le contrôle (TCC)
+        run: |
+          csrutil status || true
+          DB="/Library/Application Support/com.apple.TCC/TCC.db"
+          for SVC in kTCCServiceScreenCapture kTCCServicePostEvent kTCCServiceAccessibility; do
+            for APP in com.apple.screensharing.agent com.apple.RemoteDesktopAgent; do
+              sudo sqlite3 "$DB" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags, last_modified) VALUES ('$SVC', '$APP', 0, 2, 4, 1, 'UNUSED', 0, strftime('%s','now'));" \
+                && echo "OK : $SVC -> $APP" || echo "!! ECHEC : $SVC -> $APP"
+            done
+          done
+
       - name: Créer les comptes et activer le partage d'écran
         env:
           VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
@@ -32,16 +43,21 @@ jobs:
           KS=/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart
           # Compte vnc
           sudo sysadminctl -addUser vnc -fullName "VNC User" -password "$VNC_PASSWORD" -admin || echo "!! création vnc échouée"
+          dscl . -read /Users/vnc RecordName && echo "COMPTE vnc OK" || echo "!! COMPTE vnc NON CRÉÉ"
           # Mot de passe pour runner (2 méthodes)
           sudo dscl . -passwd /Users/runner "$VNC_PASSWORD" \
             || sudo sysadminctl -resetPasswordFor runner -newPassword "$VNC_PASSWORD" \
             || echo "!! mot de passe runner non changé : utilise le compte vnc"
-          # Partage d'écran pour vnc et runner
-          sudo $KS -activate -configure -access -on -users vnc,runner -privs -all -restart -agent -menu || echo "!! kickstart access échoué"
-          # Mot de passe VNC simple (pour TigerVNC)
-          sudo $KS -configure -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw "$VNC_PASSWORD" || echo "!! mot de passe VNC simple échoué"
+          # Partage d'écran pour vnc et runner + mot de passe VNC simple
+          sudo $KS -activate -configure -access -on -users vnc,runner -privs -all \
+            -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw "$VNC_PASSWORD" \
+            -restart -agent -menu || echo "!! kickstart échoué"
           sudo launchctl enable system/com.apple.screensharing || true
           sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist || true
+          # Redémarrer le partage d'écran pour appliquer les autorisations TCC
+          sudo killall screensharingd 2>/dev/null || true
+          sleep 5
+          nc -z localhost 5900 && echo "VNC OK" || echo "!! VNC NON ACTIF"
 
       - name: Empêcher la veille et réveiller l'écran
         run: |
