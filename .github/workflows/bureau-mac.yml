@@ -30,24 +30,26 @@ jobs:
           VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
         run: |
           KS=/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart
-          # Comptes : vnc (nouveau) + mot de passe pour runner (session déjà ouverte à l'écran)
-          sudo sysadminctl -addUser vnc -fullName "VNC User" -password "$VNC_PASSWORD" -admin
-          sudo dscl . -passwd /Users/runner "$VNC_PASSWORD"
-          # Partage d'écran pour vnc et runner, avec tous les droits
-          sudo $KS -activate -configure -access -on -users vnc,runner -privs -all -restart -agent -menu
-          sudo $KS -configure -allowAccessFor -allUsers -privs -all
+          # Compte vnc
+          sudo sysadminctl -addUser vnc -fullName "VNC User" -password "$VNC_PASSWORD" -admin || echo "!! création vnc échouée"
+          # Mot de passe pour runner (2 méthodes)
+          sudo dscl . -passwd /Users/runner "$VNC_PASSWORD" \
+            || sudo sysadminctl -resetPasswordFor runner -newPassword "$VNC_PASSWORD" \
+            || echo "!! mot de passe runner non changé : utilise le compte vnc"
+          # Partage d'écran pour vnc et runner
+          sudo $KS -activate -configure -access -on -users vnc,runner -privs -all -restart -agent -menu || echo "!! kickstart access échoué"
           # Mot de passe VNC simple (pour TigerVNC)
-          sudo $KS -configure -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw "$VNC_PASSWORD"
-          sudo launchctl enable system/com.apple.screensharing
+          sudo $KS -configure -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw "$VNC_PASSWORD" || echo "!! mot de passe VNC simple échoué"
+          sudo launchctl enable system/com.apple.screensharing || true
           sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist || true
 
       - name: Empêcher la veille et réveiller l'écran
         run: |
-          sudo pmset -a displaysleep 0 sleep 0 disksleep 0
-          defaults -currentHost write com.apple.screensaver idleTime 0
-          sudo defaults write /Library/Preferences/com.apple.screensaver loginWindowIdleTime 0
+          sudo pmset -a displaysleep 0 sleep 0 disksleep 0 || true
+          defaults -currentHost write com.apple.screensaver idleTime 0 || true
+          sudo defaults write /Library/Preferences/com.apple.screensaver loginWindowIdleTime 0 || true
           caffeinate -dimsu > /dev/null 2>&1 &
-          caffeinate -u -t 5
+          caffeinate -u -t 5 || true
 
       - name: Installer MoodleQuizMaker
         if: ${{ inputs.version != '' }}
@@ -76,6 +78,6 @@ jobs:
         run: |
           FIN=$(( $(date +%s) + ${{ inputs.minutes }} * 60 ))
           while [ $(date +%s) -lt $FIN ]; do
-            caffeinate -u -t 2
+            caffeinate -u -t 2 || true
             sleep 60
           done
