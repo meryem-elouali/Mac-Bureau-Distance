@@ -1,0 +1,60 @@
+name: Bureau Mac à distance
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Durée d'allumage (minutes, max 300)"
+        default: "60"
+      version:
+        description: "Version de MoodleQuizMaker à installer (vide = aucune)"
+        default: ""
+
+jobs:
+  bureau:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    name: Mac ${{ matrix.arch }}
+    timeout-minutes: 330
+
+    steps:
+      - name: Créer l'utilisateur et activer le partage d'écran
+        env:
+          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+        run: |
+          sudo sysadminctl -addUser vnc -fullName "VNC User" -password "$VNC_PASSWORD" -admin
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -activate -configure -access -on -users vnc -privs -all -restart -agent -menu
+          sudo launchctl enable system/com.apple.screensharing
+          sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist || true
+
+      - name: Installer MoodleQuizMaker
+        if: ${{ inputs.version != '' }}
+        run: |
+          V=${{ inputs.version }}
+          F=MoodleQuizMaker-$V-${{ matrix.arch }}.pkg
+          curl -fL -o "$F" "https://github.com/meryem-elouali/MoodleQuizMaker-releases/releases/download/v$V/$F"
+          sudo installer -pkg "$F" -target /
+
+      - name: Connecter à Tailscale
+        uses: tailscale/github-action@v3
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          hostname: mac-${{ matrix.arch }}
+
+      - name: Infos de connexion
+        run: |
+          echo "=============================================="
+          echo " Mac ${{ matrix.arch }} : $(tailscale ip -4):5900"
+          echo " Utilisateur : vnc"
+          echo "=============================================="
+
+      - name: Garder le Mac allumé
+        run: sleep $(( ${{ inputs.minutes }} * 60 ))
