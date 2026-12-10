@@ -32,6 +32,8 @@ jobs:
           sudo sysadminctl -addUser vnc -fullName "VNC User" -password "$VNC_PASSWORD" -admin
           sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
             -activate -configure -access -on -users vnc -privs -all -restart -agent -menu
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -configure -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw "$VNC_PASSWORD"
           sudo launchctl enable system/com.apple.screensharing
           sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist || true
 
@@ -52,8 +54,9 @@ jobs:
       - name: Infos de connexion
         run: |
           echo "=============================================="
-          echo " Mac ${{ matrix.arch }} : $(tailscale ip -4):5900"
-          echo " Utilisateur : vnc"
+          echo " Mac ${{ matrix.arch }}"
+          echo " Adresse TigerVNC : $(tailscale ip -4)::5900"
+          echo " Mot de passe     : ton VNC_PASSWORD"
           echo "=============================================="
 
       - name: Garder le Mac allumé
