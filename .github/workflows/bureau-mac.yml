@@ -60,3 +60,57 @@ jobs:
           nc -z localhost 5900 && echo "VNC OK" || echo "!! VNC NON ACTIF"
 
       - name: Activer SSH (envoi de fichiers et copier-coller de commandes)
+        run: |
+          sudo systemsetup -setremotelogin on 2>/dev/null || true
+          sudo launchctl enable system/com.openssh.sshd 2>/dev/null || true
+          sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist 2>/dev/null || true
+          sudo dseditgroup -o edit -a vnc -t user com.apple.access_ssh 2>/dev/null || true
+          sleep 2
+          nc -z localhost 22 && echo "SSH OK" || echo "!! SSH NON ACTIF"
+
+      - name: Empêcher la veille et réveiller l'écran
+        run: |
+          sudo pmset -a displaysleep 0 sleep 0 disksleep 0 || true
+          defaults -currentHost write com.apple.screensaver idleTime 0 || true
+          sudo defaults write /Library/Preferences/com.apple.screensaver loginWindowIdleTime 0 || true
+          caffeinate -dimsu > /dev/null 2>&1 &
+          caffeinate -u -t 5 || true
+
+      - name: Installer MoodleQuizMaker
+        if: ${{ inputs.version != '' }}
+        run: |
+          V=${{ inputs.version }}
+          F=MoodleQuizMaker-$V-${{ matrix.arch }}.pkg
+          curl -fL -o "$F" "https://github.com/meryem-elouali/MoodleQuizMaker-releases/releases/download/v$V/$F"
+          sudo installer -pkg "$F" -target /
+
+      - name: Connecter à Tailscale
+        uses: tailscale/github-action@v3
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          hostname: mac-${{ matrix.arch }}
+
+      - name: Infos de connexion
+        run: |
+          IP=$(tailscale ip -4)
+          echo "=============================================="
+          echo " Mac ${{ matrix.arch }}"
+          echo ""
+          echo " ÉCRAN (TigerVNC) : $IP::5900"
+          echo "   Utilisateur    : vnc   (ou runner)"
+          echo "   Mot de passe   : ton VNC_PASSWORD"
+          echo ""
+          echo " TERMINAL (PowerShell sur ton PC) :"
+          echo "   ssh vnc@$IP"
+          echo ""
+          echo " ENVOYER UN FICHIER (PowerShell sur ton PC) :"
+          echo "   scp \"C:\\chemin\\MonFichier\" vnc@$IP:/Users/vnc/Desktop/"
+          echo "=============================================="
+
+      - name: Garder le Mac allumé (et l'écran réveillé)
+        run: |
+          FIN=$(( $(date +%s) + ${{ inputs.minutes }} * 60 ))
+          while [ $(date +%s) -lt $FIN ]; do
+            caffeinate -u -t 2 || true
+            sleep 60
+          done
