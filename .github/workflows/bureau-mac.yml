@@ -1,27 +1,24 @@
-name: Bureau Mac à distance
+name: Bureau Mac arm64 (M1/M2)
 
 on:
   workflow_dispatch:
     inputs:
+      taille:
+        description: "standard = M1 3 cœurs (inclus dans le quota) | xlarge = M2 Pro + GPU (PAYANT ~0,10 $/min, plus fluide)"
+        type: choice
+        options: [standard, xlarge]
+        default: standard
       minutes:
         description: "Durée d'allumage (minutes, max 300)"
         default: "60"
       version:
-        description: "Version de l'installateur (ex. 2.0.6) — vide = dernière release"
+        description: "Version de l'installateur (ex. 2.0.6) — vide = release la plus récente (pre-release comprise)"
         default: ""
 
 jobs:
   bureau:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            arch: arm64
-          - os: macos-15-intel
-            arch: x64
-    runs-on: ${{ matrix.os }}
-    name: Mac ${{ matrix.arch }}
+    runs-on: ${{ inputs.taille == 'xlarge' && 'macos-15-xlarge' || 'macos-15' }}
+    name: Mac arm64 (${{ inputs.taille }})
     timeout-minutes: 330
 
     steps:
@@ -40,18 +37,17 @@ jobs:
           VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
         run: |
           KS=/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart
-          # Compte vnc + son dossier personnel (avec Downloads)
+          if [ ${#VNC_PASSWORD} -gt 8 ]; then
+            echo "!! VNC_PASSWORD fait plus de 8 caractères : en VNC, seuls les 8 premiers comptent."
+          fi
           sudo sysadminctl -addUser vnc -fullName "VNC User" -password "$VNC_PASSWORD" -admin || echo "!! création vnc échouée"
           sudo createhomedir -c -u vnc > /dev/null 2>&1 || true
-          # Mot de passe pour runner (session déjà ouverte à l'écran)
           sudo dscl . -passwd /Users/runner "$VNC_PASSWORD" \
             || sudo sysadminctl -resetPasswordFor runner -newPassword "$VNC_PASSWORD" || true
-          # Partage d'écran
           sudo $KS -activate -configure -access -on -users vnc,runner -privs -all \
             -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw "$VNC_PASSWORD" \
             -restart -agent || echo "!! kickstart échoué"
           sudo killall screensharingd 2>/dev/null || true
-          # SSH
           sudo systemsetup -setremotelogin on 2>/dev/null || true
           sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist 2>/dev/null || true
           sudo dseditgroup -o edit -a vnc -t user com.apple.access_ssh 2>/dev/null || true
@@ -63,9 +59,7 @@ jobs:
         run: |
           sudo pmset -a displaysleep 0 sleep 0 disksleep 0 || true
           caffeinate -dimsu > /dev/null 2>&1 &
-          # Couper l'indexation Spotlight (libère le processeur et le disque)
           sudo mdutil -a -i off > /dev/null 2>&1 || true
-          # Moins d'effets graphiques = affichage à distance plus fluide
           for U in runner vnc; do
             sudo -u $U defaults write com.apple.universalaccess reduceTransparency -bool true 2>/dev/null || true
             sudo -u $U defaults write com.apple.universalaccess reduceMotion -bool true 2>/dev/null || true
@@ -76,63 +70,86 @@ jobs:
           killall Dock 2>/dev/null || true
           caffeinate -u -t 3 || true
 
-      - name: Déposer l'installateur dans Téléchargements
+      - name: Fond uni + résolution réduite (moins d'images à transmettre)
+        run: |
+          perl -e 'alarm 15; exec @ARGV' osascript -e \
+            'tell application "System Events" to tell every desktop to set picture to "/System/Library/Desktop Pictures/Solid Colors/Black.png"' \
+            && echo "Fond uni OK" || echo "(fond d'écran non modifié)"
+          brew install jakehilborn/jakehilborn/displayplacer > /dev/null 2>&1 || true
+          if command -v displayplacer > /dev/null; then
+            ID=$(displayplacer list | awk '/Persistent screen id/{print $4; exit}')
+            [ -n "$ID" ] && displayplacer "id:$ID res:1280x720 scaling:off" \
+              && echo "Résolution 1280x720 OK" || echo "(résolution non modifiée)"
+          fi
+
+      - name: Déposer l'installateur arm64 dans Téléchargements
         env:
-          GH_TOKEN: ${{ github.token }}
+          # Secret RELEASES_TOKEN = token GitHub en lecture sur MoodleQuizMaker-releases
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN || github.token }}
         run: |
           REPO=meryem-elouali/MoodleQuizMaker-releases
-          ARCH=${{ matrix.arch }}
           V="${{ inputs.version }}"
           if [ -n "$V" ]; then
-            BASE="https://github.com/$REPO/releases/download/v$V"
-            F="MoodleQuizMaker-$V-$ARCH.pkg"
-            URL="$BASE/$F"
+            TAG="v$V"
           else
-            # Dernière release publiée
-            URL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-                  "https://api.github.com/repos/$REPO/releases/latest" \
-                  | grep -o "https://[^\"]*-$ARCH\.pkg" | head -1)
-            F=$(basename "$URL")
+            # Release la plus récente, pre-release comprise (ex. v2.0.6)
+            TAG=$(gh release list -R "$REPO" -L 1 --json tagName -q '.[0].tagName')
           fi
-          if [ -z "$URL" ]; then echo "!! Aucun installateur $ARCH trouvé"; exit 0; fi
-          echo "Installateur : $F"
-          curl -fL -o "/tmp/$F" "$URL" || { echo "!! Téléchargement échoué : $URL"; exit 0; }
-          curl -fsL -o "/tmp/$F.sha256" "$URL.sha256" && \
-            [ "$(awk '{print $1}' /tmp/$F.sha256)" = "$(shasum -a 256 /tmp/$F | awk '{print $1}')" ] \
-            && echo "Empreinte sha256 OK" || echo "(empreinte non vérifiée)"
-          # Copier dans Téléchargements de runner ET de vnc
+          echo "Release choisie : $TAG"
+          mkdir -p /tmp/pkg
+          if ! gh release download "$TAG" -R "$REPO" -p "*arm64*.pkg" -p "*arm64*.pkg.sha256" -D /tmp/pkg --clobber; then
+            echo "::warning::Aucun .pkg arm64 dans $TAG. Fichiers de la release :"
+            gh release view "$TAG" -R "$REPO" --json assets -q '.assets[].name' || \
+              echo "::warning::Release inaccessible : vérifie le secret RELEASES_TOKEN"
+            exit 0
+          fi
+          F=$(ls /tmp/pkg/*.pkg | head -1)
+          echo "Installateur : $(basename "$F")"
+          if [ -f "$F.sha256" ]; then
+            [ "$(awk '{print $1}' "$F.sha256")" = "$(shasum -a 256 "$F" | awk '{print $1}')" ] \
+              && echo "Empreinte sha256 OK" || echo "::warning::Empreinte sha256 DIFFÉRENTE"
+          fi
           for U in runner vnc; do
             sudo mkdir -p /Users/$U/Downloads
-            sudo cp "/tmp/$F" /Users/$U/Downloads/
+            sudo cp "$F" /Users/$U/Downloads/
             sudo chown -R $U /Users/$U/Downloads
           done
-          ls -la /Users/runner/Downloads /Users/vnc/Downloads
+          ls -la /Users/runner/Downloads
 
       - name: Connecter à Tailscale
         uses: tailscale/github-action@v3
         with:
           authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
-          hostname: mac-${{ matrix.arch }}
+          hostname: mac-arm64
           use-cache: "true"
+
+      - name: Diagnostic réseau (côté Mac)
+        run: tailscale netcheck || true
 
       - name: Infos de connexion
         run: |
           IP=$(tailscale ip -4)
           echo "=============================================="
-          echo " Mac ${{ matrix.arch }}"
+          echo " Mac arm64 (${{ inputs.taille }})"
           echo ""
-          echo " ÉCRAN (TigerVNC) : $IP::5900"
-          echo "   Utilisateur    : vnc   (ou runner)"
-          echo "   Mot de passe   : ton VNC_PASSWORD"
-          echo "   Installateur   : dossier Téléchargements"
+          echo " ÉCRAN (TurboVNC) : $IP::5900"
+          echo "   Username       : laisser vide"
+          echo "   Mot de passe   : VNC_PASSWORD (8 premiers caractères)"
+          echo "   Session macOS  : runner, mot de passe complet (clavier U.S.)"
+          echo "   Réglages VNC   : Tight + JPEG basse qualité + 256 couleurs"
           echo ""
-          echo " TERMINAL (PowerShell) : ssh vnc@$IP"
-          echo " ENVOYER UN FICHIER    : scp \"C:\\chemin\\MonFichier\" vnc@$IP:/Users/vnc/Downloads/"
+          echo " TEST RÉSEAU (PC) : tailscale ping -c 10 mac-arm64"
+          echo " SSH              : ssh vnc@$IP"
+          echo " INSTALLER        : sudo installer -pkg ~/Downloads/*.pkg -target /"
+          echo " LANCER           : open /Applications/MoodleQuizMaker.app"
           echo "=============================================="
 
       - name: Garder le Mac allumé
         run: |
-          FIN=$(( $(date +%s) + ${{ inputs.minutes }} * 60 ))
+          MIN=${{ inputs.minutes }}
+          [ "$MIN" -gt 300 ] 2>/dev/null && MIN=300
+          echo "Mac allumé pendant $MIN minutes (annule le workflow pour l'éteindre plus tôt)"
+          FIN=$(( $(date +%s) + MIN * 60 ))
           while [ $(date +%s) -lt $FIN ]; do
             caffeinate -u -t 2 || true
             sleep 60
