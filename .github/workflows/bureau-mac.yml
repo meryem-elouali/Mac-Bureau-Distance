@@ -7,7 +7,7 @@ on:
         description: "Durée d'allumage (minutes, max 300)"
         default: "60"
       version:
-        description: "Version de MoodleQuizMaker à installer (vide = aucune)"
+        description: "Version de l'installateur (ex. 2.0.6) — vide = dernière release"
         default: ""
 
 jobs:
@@ -27,7 +27,6 @@ jobs:
     steps:
       - name: Autoriser la capture d'écran et le contrôle (TCC)
         run: |
-          csrutil status || true
           DB="/Library/Application Support/com.apple.TCC/TCC.db"
           for SVC in kTCCServiceScreenCapture kTCCServicePostEvent kTCCServiceAccessibility; do
             for APP in com.apple.screensharing.agent com.apple.RemoteDesktopAgent; do
@@ -36,59 +35,85 @@ jobs:
             done
           done
 
-      - name: Créer les comptes et activer le partage d'écran
+      - name: Comptes, partage d'écran et SSH
         env:
           VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
         run: |
           KS=/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart
-          # Compte vnc
+          # Compte vnc + son dossier personnel (avec Downloads)
           sudo sysadminctl -addUser vnc -fullName "VNC User" -password "$VNC_PASSWORD" -admin || echo "!! création vnc échouée"
-          dscl . -read /Users/vnc RecordName && echo "COMPTE vnc OK" || echo "!! COMPTE vnc NON CRÉÉ"
-          # Mot de passe pour runner (2 méthodes)
+          sudo createhomedir -c -u vnc > /dev/null 2>&1 || true
+          # Mot de passe pour runner (session déjà ouverte à l'écran)
           sudo dscl . -passwd /Users/runner "$VNC_PASSWORD" \
-            || sudo sysadminctl -resetPasswordFor runner -newPassword "$VNC_PASSWORD" \
-            || echo "!! mot de passe runner non changé : utilise le compte vnc"
-          # Partage d'écran pour vnc et runner + mot de passe VNC simple
+            || sudo sysadminctl -resetPasswordFor runner -newPassword "$VNC_PASSWORD" || true
+          # Partage d'écran
           sudo $KS -activate -configure -access -on -users vnc,runner -privs -all \
             -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw "$VNC_PASSWORD" \
-            -restart -agent -menu || echo "!! kickstart échoué"
-          sudo launchctl enable system/com.apple.screensharing || true
-          sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist || true
-          # Redémarrer le partage d'écran pour appliquer les autorisations TCC
+            -restart -agent || echo "!! kickstart échoué"
           sudo killall screensharingd 2>/dev/null || true
-          sleep 5
-          nc -z localhost 5900 && echo "VNC OK" || echo "!! VNC NON ACTIF"
-
-      - name: Activer SSH (envoi de fichiers et copier-coller de commandes)
-        run: |
+          # SSH
           sudo systemsetup -setremotelogin on 2>/dev/null || true
-          sudo launchctl enable system/com.openssh.sshd 2>/dev/null || true
           sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist 2>/dev/null || true
           sudo dseditgroup -o edit -a vnc -t user com.apple.access_ssh 2>/dev/null || true
-          sleep 2
-          nc -z localhost 22 && echo "SSH OK" || echo "!! SSH NON ACTIF"
+          sleep 5
+          nc -z localhost 5900 && echo "VNC OK" || echo "!! VNC NON ACTIF"
+          nc -z localhost 22   && echo "SSH OK" || echo "!! SSH NON ACTIF"
 
-      - name: Empêcher la veille et réveiller l'écran
+      - name: Alléger le Mac (vitesse)
         run: |
           sudo pmset -a displaysleep 0 sleep 0 disksleep 0 || true
-          defaults -currentHost write com.apple.screensaver idleTime 0 || true
-          sudo defaults write /Library/Preferences/com.apple.screensaver loginWindowIdleTime 0 || true
           caffeinate -dimsu > /dev/null 2>&1 &
-          caffeinate -u -t 5 || true
+          # Couper l'indexation Spotlight (libère le processeur et le disque)
+          sudo mdutil -a -i off > /dev/null 2>&1 || true
+          # Moins d'effets graphiques = affichage à distance plus fluide
+          for U in runner vnc; do
+            sudo -u $U defaults write com.apple.universalaccess reduceTransparency -bool true 2>/dev/null || true
+            sudo -u $U defaults write com.apple.universalaccess reduceMotion -bool true 2>/dev/null || true
+            sudo -u $U defaults write NSGlobalDomain NSAutomaticWindowAnimationsEnabled -bool false 2>/dev/null || true
+            sudo -u $U defaults write com.apple.dock launchanim -bool false 2>/dev/null || true
+            sudo -u $U defaults -currentHost write com.apple.screensaver idleTime 0 2>/dev/null || true
+          done
+          killall Dock 2>/dev/null || true
+          caffeinate -u -t 3 || true
 
-      - name: Installer MoodleQuizMaker
-        if: ${{ inputs.version != '' }}
+      - name: Déposer l'installateur dans Téléchargements
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          V=${{ inputs.version }}
-          F=MoodleQuizMaker-$V-${{ matrix.arch }}.pkg
-          curl -fL -o "$F" "https://github.com/meryem-elouali/MoodleQuizMaker-releases/releases/download/v$V/$F"
-          sudo installer -pkg "$F" -target /
+          REPO=meryem-elouali/MoodleQuizMaker-releases
+          ARCH=${{ matrix.arch }}
+          V="${{ inputs.version }}"
+          if [ -n "$V" ]; then
+            BASE="https://github.com/$REPO/releases/download/v$V"
+            F="MoodleQuizMaker-$V-$ARCH.pkg"
+            URL="$BASE/$F"
+          else
+            # Dernière release publiée
+            URL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+                  "https://api.github.com/repos/$REPO/releases/latest" \
+                  | grep -o "https://[^\"]*-$ARCH\.pkg" | head -1)
+            F=$(basename "$URL")
+          fi
+          if [ -z "$URL" ]; then echo "!! Aucun installateur $ARCH trouvé"; exit 0; fi
+          echo "Installateur : $F"
+          curl -fL -o "/tmp/$F" "$URL" || { echo "!! Téléchargement échoué : $URL"; exit 0; }
+          curl -fsL -o "/tmp/$F.sha256" "$URL.sha256" && \
+            [ "$(awk '{print $1}' /tmp/$F.sha256)" = "$(shasum -a 256 /tmp/$F | awk '{print $1}')" ] \
+            && echo "Empreinte sha256 OK" || echo "(empreinte non vérifiée)"
+          # Copier dans Téléchargements de runner ET de vnc
+          for U in runner vnc; do
+            sudo mkdir -p /Users/$U/Downloads
+            sudo cp "/tmp/$F" /Users/$U/Downloads/
+            sudo chown -R $U /Users/$U/Downloads
+          done
+          ls -la /Users/runner/Downloads /Users/vnc/Downloads
 
       - name: Connecter à Tailscale
         uses: tailscale/github-action@v3
         with:
           authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
           hostname: mac-${{ matrix.arch }}
+          use-cache: "true"
 
       - name: Infos de connexion
         run: |
@@ -99,15 +124,13 @@ jobs:
           echo " ÉCRAN (TigerVNC) : $IP::5900"
           echo "   Utilisateur    : vnc   (ou runner)"
           echo "   Mot de passe   : ton VNC_PASSWORD"
+          echo "   Installateur   : dossier Téléchargements"
           echo ""
-          echo " TERMINAL (PowerShell sur ton PC) :"
-          echo "   ssh vnc@$IP"
-          echo ""
-          echo " ENVOYER UN FICHIER (PowerShell sur ton PC) :"
-          echo "   scp \"C:\\chemin\\MonFichier\" vnc@$IP:/Users/vnc/Desktop/"
+          echo " TERMINAL (PowerShell) : ssh vnc@$IP"
+          echo " ENVOYER UN FICHIER    : scp \"C:\\chemin\\MonFichier\" vnc@$IP:/Users/vnc/Downloads/"
           echo "=============================================="
 
-      - name: Garder le Mac allumé (et l'écran réveillé)
+      - name: Garder le Mac allumé
         run: |
           FIN=$(( $(date +%s) + ${{ inputs.minutes }} * 60 ))
           while [ $(date +%s) -lt $FIN ]; do
